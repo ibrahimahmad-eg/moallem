@@ -179,46 +179,49 @@ function apiText(parts, opts){
   opts = opts||{};
   var key=(DB.key||'').trim();
   if(!key) return Promise.reject(new Error('محتاج مفتاح Gemini. افتح الإعدادات والصق المفتاح الأول.'));
-  var model=(DB.model||DEFAULT_MODEL).trim();
   var inp = parts.map(function(p){ return p.text!=null ? {type:'text',text:p.text} : {type:'image',mime_type:p.mime,data:p.data}; });
   var legacyParts = parts.map(function(p){ return p.text!=null ? {text:p.text} : {inline_data:{mime_type:p.mime,data:p.data}}; });
-  var tries=[];
-  if(opts.json) tries.push({url:'/interactions',body:{model:model,input:inp,response_format:{type:'text',mime_type:'application/json'}},tag:'interactions'});
-  tries.push({url:'/interactions',body:{model:model,input:inp},tag:'interactions'});
-  tries.push({url:'/models/'+encodeURIComponent(model)+':generateContent',body:{contents:[{role:'user',parts:legacyParts}]},tag:'generateContent'});
-  var i=0, last='';
-  function step(){
-    if(i>=tries.length) return Promise.reject(new Error(last||'فشل الاتصال بالموديل'));
-    var t=tries[i++];
-    return fetch(BASE+t.url,{
-      method:'POST',
-      headers:{'Content-Type':'application/json','x-goog-api-key':key,'Api-Revision':'2026-05-20'},
-      body:JSON.stringify(t.body)
-    }).then(function(r){
+  var models=[];
+  [DB.model||DEFAULT_MODEL,'gemini-3.8-flash','gemini-3.5-flash-lite'].forEach(function(m){
+    m=(m||'').trim(); if(m && models.indexOf(m)<0) models.push(m);
+  });
+  var queue=[];
+  models.forEach(function(m){
+    queue.push({url:'/models/'+encodeURIComponent(m)+':generateContent',body:{contents:[{role:'user',parts:legacyParts}]},hdr:{}});
+    if(opts.json) queue.push({url:'/models/'+encodeURIComponent(m)+':generateContent',body:{contents:[{role:'user',parts:legacyParts}],generationConfig:{responseMimeType:'application/json'}},hdr:{}});
+    queue.push({url:'/interactions',body:opts.json?{model:m,input:inp,response_format:{type:'text',mime_type:'application/json'}}:{model:m,input:inp},hdr:{}});
+  });
+  var qi=0, last='';
+  function next(){
+    if(qi>=queue.length) return Promise.reject(new Error(last||'فشل الاتصال بالموديل'));
+    var t=queue[qi++];
+    var headers={'Content-Type':'application/json','x-goog-api-key':key};
+    for(var k in t.hdr) headers[k]=t.hdr[k];
+    return fetch(BASE+t.url,{method:'POST',headers:headers,body:JSON.stringify(t.body)}).then(function(r){
       return r.json().catch(function(){return null;}).then(function(j){
         if(r.ok){
           var txt=pickText(j);
           if(txt && txt.trim()) return txt;
           last='رد فاضي من الموديل، جرّب تاني';
-          return step();
+          return next();
         }
         var m=errMsg(j,r.status);
         if(r.status===401||r.status===403){
           var e=new Error('المفتاح مرفوض: '+m); e.fatal=true; throw e;
         }
-        if(r.status===429){ var e2=new Error('وصلت لحد الاستخدام المجاني (429). استنى دقيقة وجرّب.'); e2.fatal=true; throw e2; }
         if(r.status===400 && /API key not valid|API_KEY_INVALID/.test(m)){
           var e3=new Error('المفتاح مش صح. راجع المفتاح في الإعدادات.'); e3.fatal=true; throw e3;
         }
-        last=m; return step();
+        last=(r.status===429?'وصلت لحد الاستخدام المجاني على الموديل ده. ':r.status===404?'الموديل مش متاح لمفتاحك. ':'')+m;
+        return next();
       });
     }).catch(function(e){
       if(e && e.fatal) throw e;
       last='مشكلة في النت: '+(e.message||e);
-      return step();
+      return next();
     });
   }
-  return step();
+  return next();
 }
 function parseJSON(t){
   if(!t) throw new Error('رد فاضي');
