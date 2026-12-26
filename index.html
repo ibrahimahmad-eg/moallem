@@ -100,7 +100,7 @@ textarea.editor{min-height:60px}
 /* ===== المعلّم والسبورة — تطبيق صفحة واحدة ===== */
 var BASE = 'https://generativelanguage.googleapis.com/v1beta';
 var DEFAULT_MODEL = 'gemini-3.8-flash';
-var MODELS = ['gemini-3.8-flash','gemini-3.6-flash','gemini-3.5-flash-lite','gemini-3.1-flash-lite','gemini-helium','gemini-4-neon','gemini-4-carbon'];
+var MODELS = ['gemini-3.8-flash','gemini-3.6-flash','gemini-3.5-flash-lite','gemini-3.1-flash-lite'];
 var SUBJECTS = ['عربي','إنجليزي','رياضيات','علوم','دراسات اجتماعية','فيزياء','كيمياء','أحياء','تاريخ','جغرافيا','فلسفة ومنطق','فرنساوي','ألماني'];
 var GRADES = ['أولى إعدادي','تانية إعدادي','تالتة إعدادي','أولى ثانوي','تانية ثانوي','تالتة ثانوي'];
 var DAY = 86400000;
@@ -175,53 +175,104 @@ function errMsg(j,status){
   }catch(x){}
   return 'خطأ من السيرفر ('+status+')';
 }
-function apiText(parts, opts){
-  opts = opts||{};
-  var key=(DB.key||'').trim();
-  if(!key) return Promise.reject(new Error('محتاج مفتاح Gemini. افتح الإعدادات والصق المفتاح الأول.'));
-  var inp = parts.map(function(p){ return p.text!=null ? {type:'text',text:p.text} : {type:'image',mime_type:p.mime,data:p.data}; });
-  var legacyParts = parts.map(function(p){ return p.text!=null ? {text:p.text} : {inline_data:{mime_type:p.mime,data:p.data}}; });
-  var models=[];
+function paidModel(m){ return /gemini-4|nano-banana|imagen|veo|lyria|omni|live|tts|-image/i.test(String(m||'')); }
+function modelList(){
+  var out=[];
   [DB.model||DEFAULT_MODEL,'gemini-3.8-flash','gemini-3.5-flash-lite'].forEach(function(m){
-    m=(m||'').trim(); if(m && models.indexOf(m)<0) models.push(m);
+    m=(m||'').trim(); if(m && out.indexOf(m)<0) out.push(m);
   });
-  var queue=[];
-  models.forEach(function(m){
-    queue.push({url:'/models/'+encodeURIComponent(m)+':generateContent',body:{contents:[{role:'user',parts:legacyParts}]},hdr:{}});
-    if(opts.json) queue.push({url:'/models/'+encodeURIComponent(m)+':generateContent',body:{contents:[{role:'user',parts:legacyParts}],generationConfig:{responseMimeType:'application/json'}},hdr:{}});
-    queue.push({url:'/interactions',body:opts.json?{model:m,input:inp,response_format:{type:'text',mime_type:'application/json'}}:{model:m,input:inp},hdr:{}});
+  return out;
+}
+function apiSend(url, body, key, form){
+  var headers={'x-goog-api-key':key};
+  var opts={method:'POST',headers:headers};
+  if(form){ opts.body=body; } else { headers['Content-Type']='application/json'; opts.body=JSON.stringify(body); }
+  return fetch(BASE+url,opts).then(function(r){
+    return r.json().catch(function(){return null;}).then(function(j){
+      return {status:r.status,ok:r.ok,j:j,msg:r.ok?'':errMsg(j,r.status)};
+    });
   });
-  var qi=0, last='';
-  function next(){
-    if(qi>=queue.length) return Promise.reject(new Error(last||'فشل الاتصال بالموديل'));
-    var t=queue[qi++];
-    var headers={'Content-Type':'application/json','x-goog-api-key':key};
-    for(var k in t.hdr) headers[k]=t.hdr[k];
-    return fetch(BASE+t.url,{method:'POST',headers:headers,body:JSON.stringify(t.body)}).then(function(r){
-      return r.json().catch(function(){return null;}).then(function(j){
-        if(r.ok){
-          var txt=pickText(j);
-          if(txt && txt.trim()) return txt;
-          last='رد فاضي من الموديل، جرّب تاني';
-          return next();
-        }
-        var m=errMsg(j,r.status);
-        if(r.status===401||r.status===403){
-          var e=new Error('المفتاح مرفوض: '+m); e.fatal=true; throw e;
-        }
-        if(r.status===400 && /API key not valid|API_KEY_INVALID/.test(m)){
-          var e3=new Error('المفتاح مش صح. راجع المفتاح في الإعدادات.'); e3.fatal=true; throw e3;
-        }
-        last=(r.status===429?'وصلت لحد الاستخدام المجاني على الموديل ده. ':r.status===404?'الموديل مش متاح لمفتاحك. ':'')+m;
-        return next();
-      });
+}
+function apiWalk(queue, key){
+  var i=0, last='';
+  function step(){
+    if(i>=queue.length) throw new Error(last||'فشل الاتصال بالموديل');
+    var t=queue[i++];
+    return apiSend(t.url,t.body,key,t.form).then(function(res){
+      if(res.ok){
+        var txt=pickText(res.j);
+        if(txt && txt.trim()) return txt;
+        last='رد فاضي من الموديل، جرّب تاني'; return step();
+      }
+      var m=res.msg;
+      if(res.status===401||res.status===403){ var e1=new Error('المفتاح مرفوض: '+m); e1.fatal=true; throw e1; }
+      if(res.status===400 && /API key not valid|API_KEY_INVALID/.test(m)){ var e2=new Error('المفتاح مش صح. راجع المفتاح في الإعدادات.'); e2.fatal=true; throw e2; }
+      last=(res.status===429?'وصلت لحد الاستخدام المجاني على الموديل ده. ':res.status===404?'الموديل مش متاح لمفتاحك. ':'')+m;
+      return step();
     }).catch(function(e){
       if(e && e.fatal) throw e;
       last='مشكلة في النت: '+(e.message||e);
-      return next();
+      return step();
     });
   }
-  return next();
+  return Promise.resolve().then(step);
+}
+function inlineQueue(parts, opts){
+  var inp = parts.map(function(p){ return p.text!=null ? {type:'text',text:p.text} : {type:'image',mime_type:p.mime,data:p.data}; });
+  var legacy = parts.map(function(p){ return p.text!=null ? {text:p.text} : {inline_data:{mime_type:p.mime,data:p.data}}; });
+  var q=[];
+  modelList().forEach(function(m){
+    var url='/models/'+encodeURIComponent(m)+':generateContent';
+    q.push({url:url,body:{contents:[{role:'user',parts:legacy}]}});
+    if(opts.json) q.push({url:url,body:{contents:[{role:'user',parts:legacy}],generationConfig:{responseMimeType:'application/json'}}});
+    q.push({url:'/interactions',body:opts.json?{model:m,input:inp,response_format:{type:'text',mime_type:'application/json'}}:{model:m,input:inp}});
+  });
+  return q;
+}
+function b64ToBytes(b64){
+  var bin=atob(String(b64||'')), n=bin.length, a=new Uint8Array(n);
+  for(var i=0;i<n;i++) a[i]=bin.charCodeAt(i);
+  return a;
+}
+function uploadImage(img, key){
+  var fd=new FormData();
+  fd.append('metadata', new Blob([JSON.stringify({file:{mimeType:img.mime||'image/jpeg'}})],{type:'application/json'}));
+  fd.append('file', new Blob([b64ToBytes(img.data)],{type:img.mime||'image/jpeg'}), 'page.jpg');
+  return fetch('https://generativelanguage.googleapis.com/upload/v1beta/files',{method:'POST',headers:{'x-goog-api-key':key},body:fd})
+    .then(function(r){
+      return r.json().catch(function(){return null;}).then(function(j){
+        if(!r.ok || !j || !j.file || !j.file.uri) throw new Error(errMsg(j,r.status)||'فشل رفع الصورة');
+        return j.file.uri;
+      });
+    });
+}
+function fileQueue(parts, opts, uri){
+  var text=parts.filter(function(p){return p.text!=null;}).map(function(p){return p.text;}).join('\n');
+  var im=parts.filter(function(p){return p.image;})[0]||{};
+  var q=[];
+  modelList().forEach(function(m){
+    var arr=[{text:text},{file_data:{mime_type:im.mime||'image/jpeg',file_uri:uri}}];
+    var url='/models/'+encodeURIComponent(m)+':generateContent';
+    q.push({url:url,body:{contents:[{role:'user',parts:arr}]}});
+    if(opts.json) q.push({url:url,body:{contents:[{role:'user',parts:arr}],generationConfig:{responseMimeType:'application/json'}}});
+  });
+  return q;
+}
+function apiText(parts, opts){
+  opts=opts||{};
+  var key=(DB.key||'').trim();
+  if(!key) return Promise.reject(new Error('محتاج مفتاح Gemini. افتح الإعدادات والصق المفتاح الأول.'));
+  var imgs=parts.filter(function(p){ return p.image; });
+  return apiWalk(inlineQueue(parts,opts), key).catch(function(err){
+    if(err && err.fatal) throw err;
+    if(!imgs.length) throw err;
+    return uploadImage(imgs[0],key).then(function(uri){
+      return apiWalk(fileQueue(parts,opts,uri), key);
+    }).catch(function(e2){
+      if(e2 && e2.fatal) throw e2;
+      throw err;
+    });
+  });
 }
 function parseJSON(t){
   if(!t) throw new Error('رد فاضي');
@@ -853,9 +904,10 @@ function viewSettings(){
     '<div class="card">'+
       '<label class="lbl">الموديل</label>'+
       '<select id="modelinput">'+MODELS.map(function(m){return '<option value="'+m+'" '+(m===(DB.model||DEFAULT_MODEL)?'selected':'')+'>'+m+'</option>';}).join('')+'</select>'+
+      '<div class="mini" style="margin-top:8px">القائمة دي كلها على الطبقة المجانية. موديلات Gemini 4 (carbon / neon) مدفوعة، فمش موجودة هنا.</div>'+
       '<div class="row" style="margin-top:10px"><button class="btn sm ghost" data-act="loadmodels">الموديلات المتاحة لمفتاحي</button></div>'+
       (ui.models&&ui.models.length?'<div class="chips" style="margin-top:10px">'+ui.models.slice(0,24).map(function(m){
-        return '<button class="chip '+(m===DB.model?'on':'')+'" data-act="setmodel" data-v="'+esc(m)+'">'+esc(m)+'</button>';
+        return '<button class="chip '+(m===DB.model?'on':'')+'" data-act="setmodel" data-v="'+esc(m)+'">'+esc(m)+(paidModel(m)?' <span class="badge">مدفوع</span>':'')+'</button>';
       }).join('')+'</div>':'')+
     '</div>'+
     '<div class="card">'+
@@ -1099,7 +1151,7 @@ document.addEventListener('click',function(e){
   else if(act==='savekey'){ var kk=$('#keyinput'), mm=$('#modelinput'); if(kk) DB.key=kk.value.trim(); if(mm) DB.model=mm.value; var rt=$('#rate'); if(rt) DB.settings.rate=Math.max(0.5,Math.min(1.3,Number(rt.value)||0.92)); save(); ui.info='اتحفظ ✅'; ui.err=''; render(); }
   else if(act==='testconn'){ testConn(); }
   else if(act==='loadmodels'){ loadModels(); }
-  else if(act==='setmodel'){ DB.model=v; save(); ui.info='الموديل: '+v; render(); }
+  else if(act==='setmodel'){ DB.model=v; save(); ui.info=paidModel(v)?('الموديل ده مدفوع ومش على الطبقة المجانية — لو المفتاح مجاني هيرفضه. الأفضل gemini-3.8-flash.'):('الموديل: '+v); render(); }
   else if(act==='tts'){ DB.settings.tts=!(DB.settings.tts!==false); save(); render(); }
   else if(act==='cleardata'){ if(confirm('هتمسح كل الدروس والتقدم والمفتاح. متأكد؟')){ DB={v:1,key:'',model:DEFAULT_MODEL,subject:'',grade:'',lessons:[],xp:0,correct:0,wrong:0,settings:{tts:true,rate:0.92},onboarded:false}; save(); ui.screen='setup'; render(); } }
 });
